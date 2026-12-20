@@ -894,13 +894,48 @@ class KubeBuild(object):
         node_user=self.config.get(node_type, 'remote_user')
         node_ip=self.get_nodes(node_type)[0]
 
+        if self.args.flannel_version == 'latest':
+            flannel_url = "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml"
+        else:
+            flannel_url = (f"https://github.com/flannel-io/flannel/releases/download/"
+                           f"{self.args.flannel_version}/kube-flannel.yml")
+        local_path = f"{self.kubify_dirs['CHECKOUT_CONFIG_DIR']}/kube-flannel.yml"
+        remote_path = "/tmp/kube-flannel.yml"
+        pod_subnet = self.config.get('general', 'pod_subnet')
+
+        logging.info(f"Downloading flannel manifest from {flannel_url}.")
+        with urllib.request.urlopen(flannel_url) as f:
+            manifests = list(yaml.safe_load_all(f.read().decode('utf-8')))
+
+        # Set the flannel pod network to match the cluster's pod_subnet.
+        found_configmap = False
+        for doc in manifests:
+            if (doc and doc.get('kind') == 'ConfigMap'
+                    and doc['metadata']['name'] == 'kube-flannel-cfg'):
+                net_conf = json.loads(doc['data']['net-conf.json'])
+                logging.info(f"Changing flannel Network from {net_conf.get('Network')} to {pod_subnet}.")
+                net_conf['Network'] = pod_subnet
+                doc['data']['net-conf.json'] = json.dumps(net_conf, indent=2)
+                found_configmap = True
+
+        if not found_configmap:
+            raise RuntimeError("Could not find kube-flannel-cfg ConfigMap in flannel manifest.")
+
+        if self.args.dry_run:
+            logging.info(f"DRYRUN: Write modified flannel manifest to {local_path}.")
+        else:
+            with open(local_path, 'w') as output_file:
+                yaml.safe_dump_all(manifests, output_file, sort_keys=False)
+
         logging.info(f"Installing flannel via {node_type} node {node_ip}.")
+
+        self.scp_put_via_paramiko(local_path, node_user, node_ip, remote_path)
 
         self.run_command_via_ssh_paramiko(
             node_user,
             node_ip,
             f"sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply "
-            f"-f https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml")
+            f"-f {remote_path}")
 
     @timeit
     def store_configs_locally(self):
@@ -1035,6 +1070,9 @@ def main():
     parser.add_argument('--k8s_version',
                         default='stable-1',
                         help='Kubernetes version to install. If no patch version provided, latest minor version used.')
+    parser.add_argument('--flannel_version',
+                        default='latest',
+                        help='Flannel release to deploy, e.g. v0.26.1. Default: latest.')
     parser.add_argument('--kubeadm_init_extra_flags',
                         help='Additional flags to add to kubeadm init step.')
     parser.add_argument('--local_storage_dir',
